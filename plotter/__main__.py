@@ -1,4 +1,4 @@
-"""Ordinary Python entry point, with Pixi optional for development."""
+"""Command-line entry point and Tkinter launcher."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ from importlib.resources import files
 from pathlib import Path
 
 from .adapters import JsonlSource, MockSource
+from .playback import PlaybackSource
 from .gcode import Job, Profile, build_job, read_json, save_job
 from .images import read_image
 
@@ -63,23 +64,15 @@ def make_demo(output_dir: Path) -> Path:
     return job_path
 
 
-def prepare_window() -> None:
-    """Small file-preparation launcher; no drawing editor or machine controls."""
-    try:
-        import tkinter as tk
-        from tkinter import filedialog, ttk
-    except ImportError as exc:
-        raise ValueError(
-            "Tkinter is missing; install your Python distribution's Tk package"
-        ) from exc
+def show_prepare_screen(root) -> None:
+    """Build the image-chooser screen in `root`; can be called again to pick another image."""
+    from tkinter import filedialog, ttk
+
     from .gui import MonitorWindow
 
-    try:
-        root = tk.Tk()
-    except tk.TclError as exc:
-        raise ValueError(f"Cannot open the GUI display: {exc}") from exc
+    root.minsize(1, 1)
     root.title("Image preparation — SIMULATION ONLY")
-    root.geometry("660x300")
+    root.geometry("690x350")
     frame = ttk.Frame(root, padding=24)
     frame.pack(fill="both", expand=True)
     ttk.Label(frame, text="Image → XY Plotter", font=("TkDefaultFont", 20, "bold")).pack(anchor="w")
@@ -91,7 +84,7 @@ def prepare_window() -> None:
     ttk.Label(
         frame,
         text="Choose a JPG, PNG, or BMP to extract boundaries, save the draft job,\n"
-        "and open a read-only mock execution monitor.",
+        "and open an offline animated toolpath preview.",
     ).pack(anchor="w")
     status = ttk.Label(frame, text="No hardware connection or machine commands.", wraplength=600)
     status.pack(anchor="w", pady=12)
@@ -139,8 +132,14 @@ def prepare_window() -> None:
             root.after(50, poll)
             return
         if success:
+            closed.set()
             frame.destroy()
-            MonitorWindow(root, payload, MockSource())
+            MonitorWindow(
+                root,
+                payload,
+                PlaybackSource(),
+                on_new_image=lambda: show_prepare_screen(root),
+            )
         else:
             status.configure(text=f"Cannot prepare image: {payload}")
             choose_button.configure(state="normal")
@@ -152,8 +151,36 @@ def prepare_window() -> None:
 
     choose_button = ttk.Button(frame, text="Choose image and prepare simulation", command=choose)
     choose_button.pack(anchor="w")
+
+    def open_job():
+        if str(choose_button.cget("state")) == "disabled":
+            return
+        path = filedialog.askopenfilename(parent=root, title="Open validated plotter job",
+                                          filetypes=[("Plotter job", "*.json")])
+        if path:
+            closed.set()
+            frame.destroy()
+            MonitorWindow(root, Path(path), PlaybackSource(),
+                          on_new_image=lambda: show_prepare_screen(root))
+
+    ttk.Button(frame, text="Open existing job (.json)", command=open_job).pack(anchor="w", pady=(8, 0))
     root.protocol("WM_DELETE_WINDOW", close)
     root.after(50, poll)
+
+
+def prepare_window() -> None:
+    """Small file-preparation launcher; no drawing editor or machine controls."""
+    try:
+        import tkinter as tk
+    except ImportError as exc:
+        raise ValueError(
+            "Tkinter is missing; install your Python distribution's Tk package"
+        ) from exc
+    try:
+        root = tk.Tk()
+    except tk.TclError as exc:
+        raise ValueError(f"Cannot open the GUI display: {exc}") from exc
+    show_prepare_screen(root)
     root.mainloop()
 
 
@@ -168,7 +195,7 @@ def main(argv: list[str] | None = None) -> int:
     conversion.add_argument("--profile", type=Path, help="Default: explicitly simulated example")
     conversion.add_argument("--threshold", type=int, default=128)
     conversion.add_argument("--resolution", type=int, default=256)
-    monitor = sub.add_parser("monitor", help="Monitor mock playback or an append-only event file")
+    monitor = sub.add_parser("monitor", help="Animate a validated job or monitor an append-only event file")
     monitor.add_argument("job", type=Path)
     sources = monitor.add_mutually_exclusive_group(required=True)
     sources.add_argument("--mock", action="store_true")
@@ -190,6 +217,20 @@ def main(argv: list[str] | None = None) -> int:
         "--headless", action="store_true", help="Verify mock events without a display"
     )
     sub.add_parser("profile", help="Print the simulation profile for reference")
+    send = sub.add_parser(
+        "send", help="Stream a job to a GRBL Arduino over USB, one line at a time"
+    )
+    send.add_argument("job", type=Path)
+    send.add_argument("--port", required=True, help="Serial port, e.g. COM7 or /dev/ttyACM0")
+    send.add_argument("--baud", type=int, default=115200)
+    send.add_argument("--events", type=Path, help="Event file (default: <job>.events.jsonl)")
+    send.add_argument("--no-gui", action="store_true", help="Print progress in the terminal")
+    send.add_argument(
+        "--zero-here",
+        action="store_true",
+        help="Treat the current pen position as X0 Y0 (G92) before drawing",
+    )
+    send.add_argument("--yes", action="store_true", help="Skip the confirmation prompt")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
     try:
@@ -211,8 +252,8 @@ def main(argv: list[str] | None = None) -> int:
             from .gui import run_monitor
 
             source = (
-                MockSource(args.scenario)
-                if args.mock
+                PlaybackSource() if args.mock and args.scenario == "completed"
+                else MockSource(args.scenario) if args.mock
                 else JsonlSource(args.events, args.simulation_events)
             )
             run_monitor(args.job, source, args.stale_seconds)
@@ -236,11 +277,24 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 from .gui import run_monitor
 
-                run_monitor(job_path, MockSource())
+                run_monitor(job_path, PlaybackSource())
         elif args.command == "profile":
             import json
 
             print(json.dumps(asdict(simulation_profile()), indent=2))
+        elif args.command == "send":
+            from .sender import run_send
+
+            done = run_send(
+                args.job,
+                args.port,
+                args.baud,
+                args.events,
+                show_monitor=not args.no_gui,
+                zero_here=args.zero_here,
+                assume_yes=args.yes,
+            )
+            return 0 if done else 1
     except (OSError, ValueError, TypeError, ImportError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1

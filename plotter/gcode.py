@@ -183,6 +183,17 @@ def build_job(strokes: tuple[Stroke, ...], profile: Profile, source: dict | None
             )
             position = point
         pen(profile.pen_up, "pen_up")
+        if position is not None and position != Point(0.0, 0.0):
+            instructions.append(
+                Instruction(
+                    f"G0 X0.000 Y0.000 F{profile.travel_feed_mm_min:.3f}",
+                    "travel",
+                    position,
+                    Point(0.0, 0.0),
+                )
+            )
+        if len(instructions) > MAX_INSTRUCTIONS:
+            raise ValueError("Too many instructions; reduce image resolution")
     if len(instructions) > MAX_INSTRUCTIONS:
         raise ValueError("Too many instructions; reduce image resolution")
     identity = {
